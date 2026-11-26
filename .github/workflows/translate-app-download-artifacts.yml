@@ -230,16 +230,14 @@ jobs:
           $cacheFolder = Join-Path $env:bcArtifactCache "bc-artifact-cache"
           New-Item -ItemType Directory -Force -Path $cacheFolder | Out-Null
 
-          Download-Artifacts -artifactUrl $artifactUrl -basePath $cacheFolder
+          # -includePlatform is required: for country "base" (W1) the application artifact
+          # holds no .app files at all - the Microsoft apps (Applications\...) and System.app
+          # (ModernDev\...) live in the platform artifact. Returns @(appPath, platformPath).
+          $artifactPaths = @(Download-Artifacts -artifactUrl $artifactUrl -basePath $cacheFolder -includePlatform)
 
-          # Show directory structure
-          $topDirs = @(Get-ChildItem $cacheFolder -Directory -ErrorAction SilentlyContinue)
-          $topDirs | ForEach-Object {
-              $dirName = $_.Name
-              $appCount = @(Get-ChildItem $_.FullName -Filter "*.app" -Recurse -ErrorAction SilentlyContinue).Count
-              if ($appCount -gt 0) {
-                  Write-Host "  ${dirName}: ${appCount} app files"
-              }
+          foreach ($artifactPath in $artifactPaths) {
+              $appCount = @(Get-ChildItem $artifactPath -Filter "*.app" -Recurse -ErrorAction SilentlyContinue).Count
+              Write-Host "  ${artifactPath}: ${appCount} app files"
           }
 
           # All apps being compiled in this job share a single AL compiler run, so
@@ -309,45 +307,53 @@ jobs:
           New-Item -ItemType Directory -Force -Path $alToolsFolder | Out-Null
           Copy-Item (Join-Path $alc.DirectoryName '*') -Destination $alToolsFolder -Recurse -Force
 
-          # Collect all app files from cache
-          $allApps = @(Get-ChildItem $cacheFolder -Filter "*.app" -Recurse -ErrorAction SilentlyContinue)
+          # Collect app files from the artifacts downloaded for THIS run only (application
+          # artifact first, so a localized app wins over its W1 platform copy). Searching
+          # the whole persistent cache could pick up apps of another version.
+          $allApps = @($artifactPaths | ForEach-Object {
+              Get-ChildItem $_ -Filter "*.app" -Recurse -ErrorAction SilentlyContinue
+          })
 
-          # Copy only required Microsoft apps and their transitive dependencies.
-          # Read dependencies from every app being compiled - a repo can publish more
-          # than one app, and any of them may depend directly on a Microsoft app.
-          $appVersions = @($neededAppJsons.application | Where-Object { $_ })
-          if ($appVersions.Count -eq 0) { throw "Could not determine application version from any compiled app.json" }
-          $appMajorMinor = (($appVersions | ForEach-Object { [version]$_ } | Sort-Object -Descending | Select-Object -First 1).ToString() -split '\.')[0..1] -join '.'
-
-          Write-Host "Required Microsoft app version: $appMajorMinor"
+          # Microsoft app files are named "Microsoft_<Name>.app" or "Microsoft_<Name>_<version>.app".
+          # Match the name exactly (so "Application" never matches "Application Test"); the
+          # version is already pinned by the artifact we downloaded.
+          function Find-MicrosoftApp([string]$name) {
+              $regex = "^Microsoft_$([regex]::Escape($name))(_[\d.]+)?\.app$"
+              $allApps | Where-Object { $_.Name -match $regex } | Select-Object -First 1
+          }
 
           # Microsoft dependencies declared in app.json (e.g. E-Document Core) need their
-          # symbols too, on top of the core platform apps every AL project needs.
+          # symbols too, on top of the core apps every AL project needs. Read them from
+          # every app being compiled - a repo can publish more than one app.
           $microsoftDependencyNames = @($neededAppJsons | ForEach-Object { $_.dependencies } |
               Where-Object { $_.publisher -eq 'Microsoft' } |
               ForEach-Object { $_.name } | Select-Object -Unique)
 
-          # List of required Microsoft apps to copy (using major.minor for flexible matching)
-          $requiredMicrosoftAppPatterns = @(
-              "Microsoft_Application_*$appMajorMinor*.app",
-              "Microsoft_Base Application_*$appMajorMinor*.app",
-              "Microsoft_Business Foundation_*$appMajorMinor*.app",
-              "Microsoft_System Application_*$appMajorMinor*.app"
-          ) + @($microsoftDependencyNames | ForEach-Object { "Microsoft_${_}_*$appMajorMinor*.app" })
+          $requiredMicrosoftAppNames = @(
+              'Application',
+              'Base Application',
+              'Business Foundation',
+              'System Application'
+          ) + $microsoftDependencyNames | Select-Object -Unique
 
+          # Copied Microsoft apps, keyed by app name -> source path
           $copiedApps = @{}
-          $copiedCount = 0
+          $missingApps = @()
 
-          # Copy required Microsoft apps first using pattern matching
-          foreach ($pattern in $requiredMicrosoftAppPatterns) {
-              $foundApp = $allApps | Where-Object { $_.Name -like $pattern } | Select-Object -First 1
-              if ($foundApp) {
-                  Copy-Item $foundApp.FullName -Destination $symbolsFolder -Force
-                  $copiedApps[$foundApp.Name] = $foundApp.FullName
-                  $copiedCount++
-                  Write-Host "Copied: $($foundApp.Name)"
-              } else {
-                  Write-Host "Not found: $pattern"
+          function Copy-MicrosoftApp([string]$name) {
+              if ($copiedApps.ContainsKey($name)) { return $true }
+              $foundApp = Find-MicrosoftApp $name
+              if (-not $foundApp) { return $false }
+              Copy-Item $foundApp.FullName -Destination $symbolsFolder -Force
+              $copiedApps[$name] = $foundApp.FullName
+              Write-Host "Copied: $($foundApp.Name)"
+              return $true
+          }
+
+          foreach ($name in $requiredMicrosoftAppNames) {
+              if (-not (Copy-MicrosoftApp $name)) {
+                  Write-Host "Not found: Microsoft $name"
+                  $missingApps += $name
               }
           }
 
@@ -356,71 +362,56 @@ jobs:
           $systemApp = $allApps | Where-Object { $_.Name -eq 'System.app' } | Select-Object -First 1
           if ($systemApp) {
               Copy-Item $systemApp.FullName -Destination $symbolsFolder -Force
-              $copiedApps[$systemApp.Name] = $systemApp.FullName
-              $copiedCount++
               Write-Host "Copied: $($systemApp.Name)"
           } else {
               Write-Host "Not found: System.app"
+              $missingApps += 'System (System.app)'
           }
 
-          Write-Host "Copied $copiedCount Microsoft apps"
-
-          # XPR365 dependency apps are downloaded separately from GitHub repos (see below)
-
-          # Extract and check NavxManifest.xml in each copied app for transitive dependencies
-          $manifestAppsNeeded = @()
-          foreach ($copiedAppPath in $copiedApps.Values) {
-              try {
+          # Follow transitive Microsoft dependencies from each copied app's NavxManifest.xml
+          # until no new ones appear. The manifest uses an XML namespace, so match elements
+          # by local-name(); dependencies are <Dependency Name=".." Publisher=".." .../>.
+          $scanned = [System.Collections.Generic.HashSet[string]]::new()
+          do {
+              $newFound = $false
+              foreach ($name in @($copiedApps.Keys)) {
+                  if (-not $scanned.Add($name)) { continue }
                   $tempExtract = Join-Path $env:TEMP "manifest_$(Get-Random)"
-                  New-Item -ItemType Directory -Path $tempExtract | Out-Null
-
-                  # Extract app (it's a ZIP file)
-                  Expand-Archive -Path $copiedAppPath -DestinationPath $tempExtract -Force
-
-                  $manifest = Join-Path $tempExtract 'NavxManifest.xml'
-                  if (Test-Path $manifest) {
-                      [xml]$xml = Get-Content $manifest
-                      $dependencies = $xml.SelectNodes('//dependencies/dependency')
-                      foreach ($dep in $dependencies) {
-                          $depAppName = $dep.appName
-                          if ($depAppName -and -not $copiedApps.ContainsKey($depAppName)) {
-                              $manifestAppsNeeded += $depAppName
+                  try {
+                      New-Item -ItemType Directory -Path $tempExtract | Out-Null
+                      Expand-Archive -Path $copiedApps[$name] -DestinationPath $tempExtract -Force
+                      $manifest = Join-Path $tempExtract 'NavxManifest.xml'
+                      if (-not (Test-Path $manifest)) { continue }
+                      [xml]$xml = Get-Content $manifest -Raw
+                      foreach ($dep in $xml.SelectNodes("//*[local-name()='Dependency']")) {
+                          $depName = $dep.GetAttribute('Name')
+                          if ($dep.GetAttribute('Publisher') -ne 'Microsoft' -or -not $depName) { continue }
+                          if ($copiedApps.ContainsKey($depName)) { continue }
+                          if (Copy-MicrosoftApp $depName) {
+                              Write-Host "  (transitive dependency of $name)"
+                              $newFound = $true
+                          } else {
+                              Write-Host "Not found: Microsoft $depName (transitive dependency of $name)"
+                              $missingApps += $depName
                           }
                       }
+                  } catch {
+                      Write-Host "Warning: Could not read manifest from $($copiedApps[$name]): $($_.Exception.Message)"
+                  } finally {
+                      Remove-Item $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
                   }
-
-                  Remove-Item $tempExtract -Recurse -Force -ErrorAction SilentlyContinue
-              } catch {
-                  Write-Host "Warning: Could not read manifest from $copiedAppPath"
               }
+          } while ($newFound)
+
+          Write-Host "Copied $($copiedApps.Count + [int][bool]$systemApp) Microsoft apps from BC artifacts"
+
+          # Fail here with a clear message rather than later as a cryptic AL1022 in Compile
+          $missingApps = @($missingApps | Select-Object -Unique)
+          if ($missingApps.Count -gt 0) {
+              throw "Required Microsoft symbols not found in BC artifact $artifactUrl : $($missingApps -join ', ')"
           }
 
-          # Copy any transitive dependencies found in manifests
-          $transCount = 0
-          foreach ($appName in $manifestAppsNeeded) {
-              $foundApp = $allApps | Where-Object { $_.Name -eq $appName } | Select-Object -First 1
-              if ($foundApp -and -not $copiedApps.ContainsKey($foundApp.Name)) {
-                  Copy-Item $foundApp.FullName -Destination $symbolsFolder -Force
-                  $copiedApps[$foundApp.Name] = $foundApp.FullName
-                  $transCount++
-                  Write-Host "Copied transitive dependency: $($foundApp.Name)"
-              }
-          }
-
-          Write-Host "Total apps copied from BC artifacts: $copiedCount (all are Microsoft apps)"
-          Write-Host "XPR365 apps will be downloaded from GitHub repos below..."
-
-          # Verify Base Application and System app are present
-          $finalApps = @(Get-ChildItem $symbolsFolder -Filter "*.app" -ErrorAction SilentlyContinue)
-          $baseApp = $finalApps | Where-Object { $_.Name -like "*Base Application*" } | Select-Object -First 1
-          $systemApp = $finalApps | Where-Object { $_.Name -like "*System*" } | Select-Object -First 1
-
-          if (-not $baseApp) {
-              Write-Host "WARNING: Base Application not found!"
-          }
-          if (-not $systemApp) {
-              Write-Host "WARNING: System app not found!"
-          }
+          # XPR365 dependency apps are downloaded separately from GitHub repos (see below)
           # GhTokenWorkflow is either a classic PAT or (as AL-Go supports) a GitHub App
           # definition: {"GitHubAppClientId":"...","PrivateKey":"..."}. An app definition
           # cannot be used as a bearer token directly - sign a short-lived JWT with the
