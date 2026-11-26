@@ -26,7 +26,7 @@ defaults:
 
 jobs:
   Translate:
-    runs-on: self-hosted
+    runs-on: windows-latest
     # Otherwise GitHub Actions' own default job timeout (360 minutes) would kill the job
     # before the script's own translationMaxTimeoutMinutes ceiling ever gets a chance to
     # fire its clearer error. (GitHub Actions expressions don't support arithmetic, so this
